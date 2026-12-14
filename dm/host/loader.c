@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include <limits.h>
 #include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include "hle.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
@@ -523,6 +526,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
+        else if (!strcmp(key, "CAMERA_ASPECT")) m->camera_aspect = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
@@ -594,6 +598,38 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+// Widescreen camera (CAMERA_ASPECT, BotW 1.9.0's camera_aspect stub; ported from seedds/nxnative PR #817): the front end reports the drawable's shape at any time, possibly before
+// the module loads and before the launcher has set DM_WIDESCREEN, so the shape is kept here and published to the state page only once dm_fps_state_apply has run.
+// +0x64 float desired aspect (host; 0 = the game's own), +0x68 float effective aspect, written by the guest only after its camera took it (what the present follows)
+#define CAMERA_ASPECT_WANT 0x64
+#define CAMERA_ASPECT_ACK 0x68
+static pthread_mutex_t g_aspect_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic(uint8_t *) g_aspect_state;
+static float g_aspect_drawable;
+static int g_aspect_enabled, g_aspect_applied;
+static _Atomic int g_aspect_tall;
+static void aspect_publish_locked(void) {
+    uint8_t *state = atomic_load_explicit(&g_aspect_state, memory_order_relaxed);
+    if (!state || !g_aspect_applied) return;
+    float ratio = g_aspect_enabled && !atomic_load(&g_aspect_tall) ? g_aspect_drawable : 0;
+    uint32_t bits; memcpy(&bits, &ratio, sizeof bits);
+    atomic_store_explicit((_Atomic uint32_t *)(void *)(state + CAMERA_ASPECT_WANT), bits, memory_order_release);
+}
+void dm_game_aspect_drawable(double width, double height) {
+    if (!(width > 0 && height > 0) || !isfinite(width) || !isfinite(height)) return;
+    double ratio = width / height;
+    float wide = ratio > 16.0 / 9.0 * 1.01 && ratio <= 4.0 ? (float)ratio : 0;   // a 16:9 or narrower screen keeps the game's own framing
+    pthread_mutex_lock(&g_aspect_mu);
+    if (g_aspect_drawable != wide) { g_aspect_drawable = wide; LOG("widescreen: drawable %.0fx%.0f (%.3f:1) → camera aspect %.3f", width, height, ratio, (double)wide); aspect_publish_locked(); }
+    pthread_mutex_unlock(&g_aspect_mu);
+}
+float dm_game_aspect(void) {
+    uint8_t *state = atomic_load_explicit(&g_aspect_state, memory_order_acquire);
+    if (!state || atomic_load_explicit(&g_aspect_tall, memory_order_relaxed)) return 0;
+    uint32_t bits = atomic_load_explicit((_Atomic uint32_t *)(void *)(state + CAMERA_ASPECT_ACK), memory_order_acquire);
+    float ratio; memcpy(&ratio, &bits, sizeof ratio);
+    return ratio > 1.0f && ratio <= 4.0f ? ratio : 0;
+}
 static void install_fps_state(module_t *m) {
     size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
@@ -602,6 +638,12 @@ static void install_fps_state(module_t *m) {
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
+    if (m->camera_aspect && !strcmp(m->name, "main") && !strcmp(m->build_id, "cd57b23fa4bbad65803d9788c01821ee")) {   // the reviewed build (BotW 1.9.0) only
+        pthread_mutex_lock(&g_aspect_mu);
+        atomic_store_explicit(&g_aspect_state, dm_fps_state, memory_order_release);
+        pthread_mutex_unlock(&g_aspect_mu);
+        LOG("%s: widescreen camera available (CAMERA_ASPECT)", m->name);
+    }
 }
 static int g_fps_cut_active;
 int dm_fps_cut_active(void) { return g_fps_cut_active; }
@@ -660,11 +702,12 @@ void dm_fps_state_apply(void) {
     // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
     // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
-    const char *as = getenv("DM_SCREEN_ASPECT");
+    const char *as = getenv("DM_SCREEN_ASPECT"); int tall = 0;
     if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
         char *end; float a = strtof(as, &end);
         if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
         else {
+            tall = 1;
             uint32_t oh = (uint32_t)(1920.0f / a / 48.0f + 0.5f) * 48, lh = oh * 2 / 3; float lf = (float)lh;
             memcpy(dm_fps_state + 0x48, &oh, 4); memcpy(dm_fps_state + 0x4c, &lh, 4); memcpy(dm_fps_state + 0x50, &lf, 4);
             extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(1920, oh);   // the picture's shape for a texture that follows it (nvn_mtl.m present_shape)
@@ -692,6 +735,15 @@ void dm_fps_state_apply(void) {
             LOG("%s: screen shape: HUD moves out by %.0f (edge %.0f, listed widgets %.0f), panes %.0fx%.0f or larger stretched %.3f", g_fps_mod, anc[0], anc[2], anc[3], anc[4], anc[5], anc[1]);
             LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, oh, lh);
         }
+    }
+    {   // Widescreen camera: on unless DM_WIDESCREEN=0; a taller screen shape (above) owns the projection instead
+        const char *ws = getenv("DM_WIDESCREEN");
+        pthread_mutex_lock(&g_aspect_mu);
+        atomic_store(&g_aspect_tall, tall); g_aspect_enabled = !(ws && !strcmp(ws, "0")); g_aspect_applied = 1;
+        if (atomic_load_explicit(&g_aspect_state, memory_order_relaxed))
+            LOG("%s: widescreen camera %s", g_fps_mod, tall ? "off (a taller screen shape is set)" : g_aspect_enabled ? "on for screens wider than 16:9 (DM_WIDESCREEN=0 turns it off)" : "off (DM_WIDESCREEN=0)");
+        aspect_publish_locked();
+        pthread_mutex_unlock(&g_aspect_mu);
     }
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");

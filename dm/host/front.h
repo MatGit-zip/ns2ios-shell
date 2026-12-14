@@ -13,6 +13,10 @@ static inline void front_hud_env(void) {
 void front_run(void (*guest)(void));
 // The CAMetalLayer the graphics backend presents frames to (NULL when there is no window)
 void *front_metal_layer(void);
+// Widescreen camera (loader.c; BotW 1.9.0 CAMERA_ASPECT): the front end reports the shape the picture may fill (dm_game_aspect_drawable, any thread); wider than 16:9 asks the
+// game's camera for that ratio. dm_game_aspect is the ratio the camera acknowledged after writing it (0 = the game's own framing), which the present and the layout follow
+void dm_game_aspect_drawable(double width, double height);
+float dm_game_aspect(void);
 // The highest refresh rate of the screen the game is shown on in Hz, 0 = not known (front_mac.m: the window's screen; front_ios.m: the game view's screen, 60 in Low Power Mode). Any thread
 int front_screen_max_fps(void);
 // The screen's native refresh rate before front_screen_match temporarily switched it to a lower fixed rate in fullscreen (front_mac.m; on iOS, same as front_screen_max_fps). Any thread

@@ -290,6 +290,9 @@ void dm_remember_user_env(void) { g_user_from_saved = 1; }
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
     if (!onTV && self.customPicture)
         layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
+    // Widescreen camera (loader.c dm_game_aspect_drawable; BotW 1.9.0): a landscape overlay asks the game's camera for the whole screen's shape; once the camera acknowledged it the
+    // present reports that wider picture shape (nvn_mtl.m) and the view above fills the screen. Split, portrait and TV layouts keep 16:9
+    if (!onTV && !layout.separated && b.size.width > b.size.height) dm_game_aspect_drawable(b.size.width, b.size.height); else dm_game_aspect_drawable(16, 9);
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
