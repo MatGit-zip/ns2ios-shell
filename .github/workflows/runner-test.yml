@@ -1,0 +1,14 @@
+name: Runner test
+on:
+  push:
+    branches: [runner-test]
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [xcode-27, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - run: echo "hello from ${{ matrix.os }}"; uname -a; (xcodebuild -version || true)
